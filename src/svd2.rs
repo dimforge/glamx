@@ -80,7 +80,7 @@ macro_rules! impl_svd2 {
             #[inline]
             pub fn recompose(&self) -> $Mat2 {
                 let u_s = <$Mat2>::from_cols(self.u.col(0) * self.s.x, self.u.col(1) * self.s.y);
-                u_s * self.vt.transpose()
+                u_s * self.vt
             }
 
         }
@@ -175,10 +175,28 @@ mod tests {
         assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-6);
     }
 
+    // The matrices above all have a negative determinant or a diagonal `vt`: their `vt` is its own transpose.
+    #[test]
+    fn svd_2x2_positive_determinant() {
+        let mat = glam::Mat2::from_cols_array_2d(&[[1.0, 0.0], [1.0, 1.0]]);
+        let svd = Svd2::from_matrix(mat);
+
+        assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-6);
+    }
+
     #[cfg(feature = "f64")]
     #[test]
     fn svd_2x2_f64() {
         let mat = glam::DMat2::from_cols_array_2d(&[[4.0, 3.0], [2.0, 1.0]]);
+        let svd = DSvd2::from_matrix(mat);
+
+        assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-10);
+    }
+
+    #[cfg(feature = "f64")]
+    #[test]
+    fn svd_2x2_positive_determinant_f64() {
+        let mat = glam::DMat2::from_cols_array_2d(&[[1.0, 0.0], [1.0, 1.0]]);
         let svd = DSvd2::from_matrix(mat);
 
         assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-10);
