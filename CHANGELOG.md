@@ -1,3 +1,8 @@
+# Unreleased
+
+- Fix `Svd2::recompose` and `DSvd2::recompose` multiplying by `V` instead of `V^T`. The result was wrong for most
+  matrices with a positive determinant.
+
 # v0.3.1
 
 - Add `From` conversions between `Pose2`/`Pose3` and their `(translation, rotation)` tuples.
