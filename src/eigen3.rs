@@ -138,11 +138,10 @@ macro_rules! impl_symmetric_eigen3 {
                     i_max = 2;
                 }
 
-                // When all eigenvalues are equal (multiplicity 3), mat - eigenvalue * I is the
-                // zero matrix, so all cross products are zero. Any unit vector is a valid
-                // eigenvector in this case.
-                if d_max < 1e-20 {
-                    return <$Vec3>::X;
+                // The squared cross products are of degree 4 in the entries of `cols`, so they get too
+                // small or too large if these entries are small or large.
+                if d_max < 1e-20 || d_max == <$Real>::INFINITY {
+                    return Self::eigenvector1_scaled(cols, eigenvalue1);
                 }
 
                 if i_max == 0 {
@@ -152,6 +151,38 @@ macro_rules! impl_symmetric_eigen3 {
                 } else {
                     c1xc2 / d2.sqrt()
                 }
+            }
+
+            /// The same as `eigenvector1`, with `cols = mat - eigenvalue1 * I` scaled to have entries
+            /// around 1.
+            #[cold]
+            fn eigenvector1_scaled(cols: $Mat3, eigenvalue1: $Real) -> $Vec3 {
+                let scale = cols.x_axis.abs().max(cols.y_axis.abs()).max(cols.z_axis.abs()).max_element();
+
+                // When all eigenvalues are equal (multiplicity 3), `cols` is the zero matrix, up to
+                // rounding errors. Any unit vector is a valid eigenvector in this case.
+                if scale <= 8.0 * <$Real>::EPSILON * eigenvalue1.abs() {
+                    return <$Vec3>::X;
+                }
+
+                let c0 = cols.x_axis / scale;
+                let c1 = cols.y_axis / scale;
+                let c2 = cols.z_axis / scale;
+
+                let c0xc2 = c0.cross(c2);
+                let c1xc2 = c1.cross(c2);
+
+                let mut longest = c0.cross(c1);
+                if c0xc2.length_squared() > longest.length_squared() {
+                    longest = c0xc2;
+                }
+                if c1xc2.length_squared() > longest.length_squared() {
+                    longest = c1xc2;
+                }
+
+                // The cross products are zero if the columns are parallel: `eigenvalue1` doesn't have
+                // a multiplicity of 1.
+                longest.normalize_or(<$Vec3>::X)
             }
 
             /// Computes the unit-length eigenvector corresponding to the `eigenvalue2` of `mat` that was
@@ -372,6 +403,104 @@ mod tests {
             glam::DVec3::new(-7.6051016780, 0.5774961930, 15.0276054850),
             epsilon = 1.0e-8
         );
+    }
+
+    #[test]
+    fn eigen_3x3_any_scale() {
+        // The eigenvectors don't depend on the scale of the matrix.
+        let mat =
+            glam::Mat3::from_cols_array_2d(&[[2.0, 7.0, 8.0], [7.0, 6.0, 3.0], [8.0, 3.0, 0.0]]);
+
+        for scale in [1.0e-12, 1.0e-6, 1.0e-3, 1.0, 1.0e3, 1.0e6, 1.0e12] {
+            let scaled = mat * scale;
+            let eigen = SymmetricEigen3::new(scaled);
+            let eigen_a = SymmetricEigen3A::new(scaled.into());
+
+            for (vectors, values) in [
+                (eigen.eigenvectors, eigen.eigenvalues),
+                (eigen_a.eigenvectors.into(), eigen_a.eigenvalues.into()),
+            ] {
+                assert_relative_eq!(
+                    vectors * vectors.transpose(),
+                    glam::Mat3::IDENTITY,
+                    epsilon = 1.0e-5
+                );
+                assert_relative_eq!(
+                    vectors * glam::Mat3::from_diagonal(values / scale) * vectors.transpose(),
+                    mat,
+                    epsilon = 1.0e-4
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "f64")]
+    #[test]
+    fn eigen_3x3_any_scale_f64() {
+        let mat =
+            glam::DMat3::from_cols_array_2d(&[[2.0, 7.0, 8.0], [7.0, 6.0, 3.0], [8.0, 3.0, 0.0]]);
+
+        for scale in [1.0e-100, 1.0e-12, 1.0e-6, 1.0, 1.0e6, 1.0e12, 1.0e100] {
+            let eigen = DSymmetricEigen3::new(mat * scale);
+            let vectors = eigen.eigenvectors;
+            assert_relative_eq!(
+                vectors * vectors.transpose(),
+                glam::DMat3::IDENTITY,
+                epsilon = 1.0e-13
+            );
+            assert_relative_eq!(
+                vectors
+                    * glam::DMat3::from_diagonal(eigen.eigenvalues / scale)
+                    * vectors.transpose(),
+                mat,
+                epsilon = 1.0e-12
+            );
+        }
+    }
+
+    #[cfg(feature = "f64")]
+    #[test]
+    fn eigen_3x3_nearly_equal_eigenvalues() {
+        // The eigenvalues are 1, 1 + 1e-6 and 1 + 3e-6: close to each other, but distinct.
+        let rotation = glam::DMat3::from_quat(glam::DQuat::from_axis_angle(
+            glam::DVec3::new(1.0, 2.0, 3.0).normalize(),
+            0.9,
+        ));
+        let diagonal = glam::DVec3::new(1.0, 1.0 + 1.0e-6, 1.0 + 3.0e-6);
+        let mat = rotation * glam::DMat3::from_diagonal(diagonal) * rotation.transpose();
+        let eigen = DSymmetricEigen3::new(mat);
+
+        for i in 0..3 {
+            let v = eigen.eigenvectors.col(i);
+            assert_relative_eq!(mat * v, v * eigen.eigenvalues[i], epsilon = 1.0e-13);
+        }
+    }
+
+    #[test]
+    fn eigen_3x3_uniform_scaling_any_scale() {
+        for scale in [0.0, 1.0e-12, 1.0e-6, 1.0, 1.0e6, 1.0e12] {
+            // A multiple of the identity keeps the coordinate axes.
+            let mut mat = glam::Mat3::from_diagonal(glam::Vec3::splat(scale));
+            assert_eq!(SymmetricEigen3::new(mat).eigenvectors.x_axis, glam::Vec3::X);
+
+            // With rounding errors in its entries, any orthonormal basis is right.
+            mat.x_axis.y = f32::EPSILON * scale;
+            mat.y_axis.x = f32::EPSILON * scale;
+            let vectors = SymmetricEigen3::new(mat).eigenvectors;
+            assert_relative_eq!(
+                vectors * vectors.transpose(),
+                glam::Mat3::IDENTITY,
+                epsilon = 1.0e-5
+            );
+        }
+    }
+
+    #[test]
+    fn eigen_3x3_nan_stays_nan() {
+        let mut mat = glam::Mat3::from_diagonal(glam::Vec3::new(1.0, 2.0, 3.0));
+        mat.x_axis.y = f32::NAN;
+        mat.y_axis.x = f32::NAN;
+        assert!(SymmetricEigen3::new(mat).eigenvectors.is_nan());
     }
 
     #[test]

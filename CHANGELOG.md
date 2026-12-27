@@ -1,3 +1,8 @@
+# Unreleased
+
+- Fix `SymmetricEigen3` returning the coordinate axes instead of the eigenvectors of a matrix with small entries (below
+  about `1e-5`), or whose eigenvalues are close to each other, and invalid eigenvectors for large `f32` entries.
+
 # v0.3.1
 
 - Add `From` conversions between `Pose2`/`Pose3` and their `(translation, rotation)` tuples.
