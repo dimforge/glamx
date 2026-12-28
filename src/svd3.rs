@@ -1,7 +1,11 @@
 //! SVD decomposition for 3x3 matrices.
 //!
-//! Uses eigendecomposition of A^T * A to compute singular values and right singular vectors,
-//! then derives left singular vectors from those.
+//! Pre-scales the input matrix across the full IEEE-754 normal/subnormal range, warm-starts `V`
+//! from `SymmetricEigen3(A^T A)`, and refines `(W = A V, V)` with 1-sided Hestenes Jacobi
+//! orthogonalization directly in `A` space so small singular values never lose half their
+//! mantissa from `A^T A` squaring.
+
+#![allow(clippy::manual_swap)] // Needed for spirv compatibility.
 
 #[cfg(not(feature = "std"))]
 use simba::scalar::ComplexField;
@@ -41,57 +45,143 @@ macro_rules! impl_svd3 {
             /// - `S` is a diagonal matrix (stored as a vector of singular values)
             /// - `V^T` is the transpose of an orthogonal matrix
             ///
-            /// The singular values are sorted in descending order (s.x >= s.y >= s.z).
+            /// The singular values are sorted in descending order (`s.x >= s.y >= s.z >= 0`).
             #[inline]
             pub fn from_matrix(a: $Mat3) -> Self {
-                // Compute A^T * A (symmetric positive semi-definite)
-                let ata = a.transpose() * a;
+                let scale = a
+                    .x_axis
+                    .abs()
+                    .max_element()
+                    .max(a.y_axis.abs().max_element())
+                    .max(a.z_axis.abs().max_element());
 
-                // Eigendecomposition of A^T * A gives:
-                // - eigenvalues = singular values squared
-                // - eigenvectors = right singular vectors (columns of V)
-                let eigen = <$SymmetricEigen3>::new(ata).reverse(); // reverse to get descending order
+                if scale == 0.0 || !scale.is_finite() {
+                    return Self {
+                        u: <$Mat3>::IDENTITY,
+                        s: <$Vec3>::ZERO,
+                        vt: <$Mat3>::IDENTITY,
+                    };
+                }
 
-                // Singular values are square roots of eigenvalues
-                let s = <$Vec3>::new(
-                    eigen.eigenvalues.x.max(0.0).sqrt(),
-                    eigen.eigenvalues.y.max(0.0).sqrt(),
-                    eigen.eigenvalues.z.max(0.0).sqrt(),
-                );
+                // Direct division avoids 1/scale overflow on subnormal inputs.
+                let a_scaled =
+                    <$Mat3>::from_cols(a.x_axis / scale, a.y_axis / scale, a.z_axis / scale);
 
-                // V is the eigenvector matrix
-                let v = eigen.eigenvectors;
+                // Warm-start V from A^T * A, then refine W = A_scaled * V via 1-sided Hestenes
+                // Jacobi sweeps directly on W's columns so singular values retain full precision
+                // without squaring the condition number.
+                let ata = a_scaled.transpose() * a_scaled;
+                let v_init = <$SymmetricEigen3>::new(ata).reverse().eigenvectors;
 
-                // Compute U = A * V * S^(-1) for each column
-                // U.col(i) = A * V.col(i) / s[i]
-                let epsilon: $Real = 1e-10;
+                let mut v0 = v_init.x_axis;
+                let mut v1 = v_init.y_axis;
+                let mut v2 = v_init.z_axis;
 
-                // Compute U columns with Gram-Schmidt orthogonalization
-                let u_col0_raw = if s.x > epsilon {
-                    (a * v.col(0)) / s.x
+                let mut w0 = a_scaled * v0;
+                let mut w1 = a_scaled * v1;
+                let mut w2 = a_scaled * v2;
+
+                let eps = <$Real>::EPSILON;
+                let tau_limit = 1.0 / eps;
+
+                #[inline]
+                fn hestenes_step(
+                    wp: &mut $Vec3,
+                    wq: &mut $Vec3,
+                    vp: &mut $Vec3,
+                    vq: &mut $Vec3,
+                    eps: $Real,
+                    tau_limit: $Real,
+                ) {
+                    let mut alpha = wp.length_squared();
+                    let mut beta = wq.length_squared();
+                    if alpha < beta {
+                        let tw = *wp; *wp = *wq; *wq = -tw;
+                        let tv = *vp; *vp = *vq; *vq = -tv;
+                        let tn = alpha; alpha = beta; beta = tn;
+                    }
+                    let gamma = wp.dot(*wq);
+                    if gamma.abs() <= eps * (alpha * beta).sqrt() {
+                        return;
+                    }
+                    let tau = (alpha - beta) / (2.0 * gamma);
+                    let t = if tau.abs() > tau_limit {
+                        0.5 / tau
+                    } else if tau >= 0.0 {
+                        1.0 / (tau + (1.0 + tau * tau).sqrt())
+                    } else {
+                        -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                    };
+                    let c = 1.0 / (1.0 + t * t).sqrt();
+                    let s = t * c;
+
+                    let nwp = *wp * c + *wq * s;
+                    let nwq = *wq * c - *wp * s;
+                    *wp = nwp;
+                    *wq = nwq;
+
+                    let nvp = *vp * c + *vq * s;
+                    let nvq = *vq * c - *vp * s;
+                    *vp = nvp;
+                    *vq = nvq;
+                }
+
+                let mut sweep = 0;
+                while sweep < 4 {
+                    hestenes_step(&mut w0, &mut w1, &mut v0, &mut v1, eps, tau_limit);
+                    hestenes_step(&mut w0, &mut w2, &mut v0, &mut v2, eps, tau_limit);
+                    hestenes_step(&mut w1, &mut w2, &mut v1, &mut v2, eps, tau_limit);
+                    sweep += 1;
+                }
+
+                let mut s0 = w0.length();
+                let mut s1 = w1.length();
+                let mut s2 = w2.length();
+
+                // Ensure strict descending singular value order (SPIR-V safe manual swaps).
+                if s0 < s1 {
+                    let ts = s0; s0 = s1; s1 = ts;
+                    let tw = w0; w0 = w1; w1 = -tw;
+                    let tv = v0; v0 = v1; v1 = -tv;
+                }
+                if s1 < s2 {
+                    let ts = s1; s1 = s2; s2 = ts;
+                    let tw = w1; w1 = w2; w2 = -tw;
+                    let tv = v1; v1 = v2; v2 = -tv;
+                }
+                if s0 < s1 {
+                    let ts = s0; s0 = s1; s1 = ts;
+                    let tw = w0; w0 = w1; w1 = -tw;
+                    let tv = v0; v0 = v1; v1 = -tv;
+                }
+
+                let rank_tol = s0 * (16.0 * eps);
+
+                let u0 = if s0 > 0.0 {
+                    (w0 / s0).normalize_or(<$Vec3>::X)
                 } else {
-                    v.col(0)
+                    <$Vec3>::X
                 };
-                let u_col0 = u_col0_raw.normalize();
 
-                let u_col1_raw = if s.y > epsilon {
-                    (a * v.col(1)) / s.y
+                let u1 = if s1 > rank_tol {
+                    let u1_raw = w1 / s1;
+                    (u1_raw - u0 * u1_raw.dot(u0))
+                        .try_normalize()
+                        .unwrap_or_else(|| Self::any_orthogonal(u0))
                 } else {
-                    Self::any_orthogonal(u_col0)
+                    Self::any_orthogonal(u0)
                 };
-                // Orthogonalize against u_col0
-                let u_col1 = (u_col1_raw - u_col0 * u_col1_raw.dot(u_col0)).normalize();
 
-                let u_col2_raw = if s.z > epsilon {
-                    (a * v.col(2)) / s.z
+                let cross01 = u0.cross(u1);
+                let u2 = if s2 > 0.0 && w2.dot(cross01) < 0.0 {
+                    -cross01
                 } else {
-                    u_col0.cross(u_col1)
+                    cross01
                 };
-                // Orthogonalize against u_col0 and u_col1
-                let u_col2_orth = u_col2_raw - u_col0 * u_col2_raw.dot(u_col0) - u_col1 * u_col2_raw.dot(u_col1);
-                let u_col2 = u_col2_orth.normalize();
 
-                let u = <$Mat3>::from_cols(u_col0, u_col1, u_col2);
+                let u = <$Mat3>::from_cols(u0, u1, u2);
+                let v = <$Mat3>::from_cols(v0, v1, v2);
+                let s = <$Vec3>::new(s0 * scale, s1 * scale, s2 * scale);
 
                 Self {
                     u,
@@ -217,8 +307,8 @@ mod tests {
         let mat = glam::Mat3::IDENTITY;
         let svd = Svd3::from_matrix(mat);
 
-        assert_relative_eq!(svd.s, glam::Vec3::new(1.0, 1.0, 1.0), epsilon = 1e-5);
-        assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-5);
+        assert_relative_eq!(svd.s, glam::Vec3::new(1.0, 1.0, 1.0), epsilon = 1e-6);
+        assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-6);
     }
 
     #[test]
@@ -226,38 +316,43 @@ mod tests {
         let mat = glam::Mat3::from_diagonal(glam::Vec3::new(4.0, 3.0, 2.0));
         let svd = Svd3::from_matrix(mat);
 
-        // Singular values should be sorted in descending order
-        assert_relative_eq!(svd.s, glam::Vec3::new(4.0, 3.0, 2.0), epsilon = 1e-5);
-        assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-5);
+        assert_relative_eq!(svd.s, glam::Vec3::new(4.0, 3.0, 2.0), epsilon = 1e-6);
+        assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-6);
     }
 
     #[test]
-    fn svd_3x3_general() {
-        // Use a full-rank matrix
+    fn svd_3x3_general_and_ill_conditioned() {
         let mat =
             glam::Mat3::from_cols_array_2d(&[[1.0, 4.0, 7.0], [2.0, 5.0, 9.0], [3.0, 6.0, 10.0]]);
         let svd = Svd3::from_matrix(mat);
 
-        // Verify recomposition (some numerical error from orthogonalization)
-        assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-2);
-
-        // Verify singular values are sorted in descending order
+        assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-5);
         assert!(svd.s.x >= svd.s.y);
         assert!(svd.s.y >= svd.s.z);
-
-        // Verify U is orthogonal
         assert_relative_eq!(
             svd.u * svd.u.transpose(),
             glam::Mat3::IDENTITY,
             epsilon = 1e-5
         );
-
-        // Verify V^T is orthogonal
         assert_relative_eq!(
             svd.vt * svd.vt.transpose(),
             glam::Mat3::IDENTITY,
             epsilon = 1e-5
         );
+
+        // Ill-conditioned matrix where A^T * A loses s_2^2 = 1e-10 beneath 1.0 in f32!
+        let r1 = glam::Mat3::from_rotation_x(0.7) * glam::Mat3::from_rotation_y(-0.4);
+        let r2 = glam::Mat3::from_rotation_z(1.1);
+        let ill = r1 * glam::Mat3::from_diagonal(glam::Vec3::new(1.0, 0.5, 1.0e-5)) * r2;
+        let svd_ill = Svd3::from_matrix(ill);
+        assert_relative_eq!(svd_ill.s.x, 1.0, epsilon = 1e-5);
+        assert_relative_eq!(svd_ill.s.y, 0.5, epsilon = 1e-5);
+        assert_relative_eq!(svd_ill.s.z, 1.0e-5, epsilon = 1e-7);
+        assert_relative_eq!(svd_ill.recompose(), ill, epsilon = 1e-5);
+
+        // Svd3A SIMD-aligned check
+        let svd_a = Svd3A::from_matrix(glam::Mat3A::from(mat));
+        assert_relative_eq!(glam::Mat3::from(svd_a.recompose()), mat, epsilon = 1e-5);
     }
 
     #[test]
@@ -265,32 +360,136 @@ mod tests {
         let mat = glam::Mat3::from_rotation_x(0.5) * glam::Mat3::from_rotation_y(0.3);
         let svd = Svd3::from_matrix(mat);
 
-        // A rotation matrix has singular values of 1
         assert_relative_eq!(svd.s, glam::Vec3::ONE, epsilon = 1e-5);
         assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-5);
     }
 
     #[cfg(feature = "f64")]
     #[test]
-    fn svd_3x3_f64() {
+    fn svd_3x3_f64_and_sweep() {
         let mat =
             glam::DMat3::from_cols_array_2d(&[[1.0, 4.0, 7.0], [2.0, 5.0, 9.0], [3.0, 6.0, 10.0]]);
         let svd = DSvd3::from_matrix(mat);
+        assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-13);
 
-        assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-8);
+        let mut state: u64 = 0xCAFE_BABE_DEAD_BEEF;
+        let mut next = || -> f64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        for _ in 0..300 {
+            let m = glam::DMat3::from_cols(
+                glam::DVec3::new(next() * 10.0, next() * 10.0, next() * 10.0),
+                glam::DVec3::new(next() * 10.0, next() * 10.0, next() * 10.0),
+                glam::DVec3::new(next() * 10.0, next() * 10.0, next() * 10.0),
+            );
+            let s = DSvd3::from_matrix(m);
+            assert!(s.s.x >= s.s.y && s.s.y >= s.s.z && s.s.z >= 0.0);
+            assert_relative_eq!(
+                s.u * s.u.transpose(),
+                glam::DMat3::IDENTITY,
+                epsilon = 1e-13
+            );
+            assert_relative_eq!(
+                s.vt * s.vt.transpose(),
+                glam::DMat3::IDENTITY,
+                epsilon = 1e-13
+            );
+            assert_relative_eq!(s.recompose(), m, epsilon = 1e-12);
+        }
     }
 
     #[test]
     fn svd_3x3_rank_deficient() {
-        // Test with a rank-2 matrix (third singular value is 0)
         let mat =
             glam::Mat3::from_cols_array_2d(&[[1.0, 4.0, 7.0], [2.0, 5.0, 8.0], [3.0, 6.0, 9.0]]);
         let svd = Svd3::from_matrix(mat);
 
-        // Verify recomposition (larger tolerance for rank-deficient matrices)
-        assert_relative_eq!(svd.recompose(), mat, epsilon = 0.02);
+        assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-5);
+        assert!(svd.s.z < 1e-5);
+    }
 
-        // Third singular value should be small (matrix is nearly rank 2)
-        assert!(svd.s.z < 0.1);
+    #[test]
+    fn svd_3x3_small_and_oblate_scales() {
+        let rot = glam::Mat3::from_rotation_x(0.6) * glam::Mat3::from_rotation_z(-0.4);
+        let m_unit =
+            rot * glam::Mat3::from_diagonal(glam::Vec3::new(2.0, 2.0, 7.0)) * rot.transpose();
+        for scale in [1.0e-40_f32, f32::MIN_POSITIVE, 1.0e-15, 1.0, 1.0e20, 1.0e30] {
+            let mat = glam::Mat3::from_cols(
+                m_unit.x_axis * scale,
+                m_unit.y_axis * scale,
+                m_unit.z_axis * scale,
+            );
+            let svd = Svd3::from_matrix(mat);
+            assert!(svd.s.is_finite(), "scale={scale}");
+            let mat_n =
+                glam::Mat3::from_cols(mat.x_axis / scale, mat.y_axis / scale, mat.z_axis / scale);
+            let rec_n = glam::Mat3::from_cols(
+                svd.u.col(0) * (svd.s.x / scale),
+                svd.u.col(1) * (svd.s.y / scale),
+                svd.u.col(2) * (svd.s.z / scale),
+            ) * svd.vt;
+            assert_relative_eq!(rec_n, mat_n, epsilon = 1e-5);
+        }
+    }
+
+    #[test]
+    fn svd_3x3_reflected_rank1_zero_and_sweep() {
+        let zero = Svd3::from_matrix(glam::Mat3::ZERO);
+        assert_eq!(zero.s, glam::Vec3::ZERO);
+
+        let rank1 = glam::Mat3::from_cols(
+            glam::Vec3::new(3.0, 0.0, 0.0),
+            glam::Vec3::new(6.0, 0.0, 0.0),
+            glam::Vec3::new(-6.0, 0.0, 0.0),
+        );
+        let sr1 = Svd3::from_matrix(rank1);
+        assert_relative_eq!(sr1.s, glam::Vec3::new(9.0, 0.0, 0.0), epsilon = 1e-5);
+        assert_relative_eq!(sr1.recompose(), rank1, epsilon = 1e-5);
+        assert_relative_eq!(
+            sr1.u * sr1.u.transpose(),
+            glam::Mat3::IDENTITY,
+            epsilon = 1e-5
+        );
+        assert_relative_eq!(
+            sr1.vt * sr1.vt.transpose(),
+            glam::Mat3::IDENTITY,
+            epsilon = 1e-5
+        );
+
+        let refl = glam::Mat3::from_diagonal(glam::Vec3::new(-4.0, 3.0, 2.0));
+        let sr = Svd3::from_matrix(refl);
+        assert_relative_eq!(sr.s, glam::Vec3::new(4.0, 3.0, 2.0), epsilon = 1e-5);
+        assert_relative_eq!(sr.recompose(), refl, epsilon = 1e-5);
+
+        let mut state: u64 = 0x243F_6A88_85A3_08D3;
+        let mut next = || -> f32 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for _ in 0..500 {
+            let m = glam::Mat3::from_cols(
+                glam::Vec3::new(next(), next(), next()),
+                glam::Vec3::new(next(), next(), next()),
+                glam::Vec3::new(next(), next(), next()),
+            );
+            let svd = Svd3::from_matrix(m);
+            assert!(svd.s.x >= svd.s.y && svd.s.y >= svd.s.z && svd.s.z >= 0.0);
+            assert_relative_eq!(
+                svd.u * svd.u.transpose(),
+                glam::Mat3::IDENTITY,
+                epsilon = 1e-5
+            );
+            assert_relative_eq!(
+                svd.vt * svd.vt.transpose(),
+                glam::Mat3::IDENTITY,
+                epsilon = 1e-5
+            );
+            assert_relative_eq!(svd.recompose(), m, epsilon = 1e-5);
+        }
     }
 }

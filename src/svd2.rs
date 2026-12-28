@@ -33,27 +33,47 @@ macro_rules! impl_svd2 {
             /// - `S` is a diagonal matrix (stored as a vector of singular values)
             /// - `V^T` is the transpose of an orthogonal matrix
             ///
-            /// The singular values are sorted in descending order (s.x >= s.y).
+            /// The singular values are sorted in descending order (`s.x >= s.y >= 0`).
             #[inline]
             pub fn from_matrix(m: $Mat2) -> Self {
-                let e = (m.col(0).x + m.col(1).y) * 0.5;
-                let f = (m.col(0).x - m.col(1).y) * 0.5;
-                let g = (m.col(0).y + m.col(1).x) * 0.5;
-                let h = (m.col(0).y - m.col(1).x) * 0.5;
+                let scale = m
+                    .x_axis
+                    .abs()
+                    .max_element()
+                    .max(m.y_axis.abs().max_element());
+                if scale == 0.0 || !scale.is_finite() {
+                    return Self {
+                        u: <$Mat2>::IDENTITY,
+                        s: <$Vec2>::ZERO,
+                        vt: <$Mat2>::IDENTITY,
+                    };
+                }
+
+                // Pre-scale via direct division so normal/subnormal/huge inputs never
+                // overflow e^2 + h^2 or trip an unscaled rotation threshold.
+                let m00 = m.col(0).x / scale;
+                let m10 = m.col(0).y / scale;
+                let m01 = m.col(1).x / scale;
+                let m11 = m.col(1).y / scale;
+
+                let e = (m00 + m11) * 0.5;
+                let f = (m00 - m11) * 0.5;
+                let g = (m10 + m01) * 0.5;
+                let h = (m10 - m01) * 0.5;
                 let q = (e * e + h * h).sqrt();
                 let r = (f * f + g * g).sqrt();
 
-                // Note that the singular values are always sorted because sx >= sy
-                // because q >= 0 and r >= 0.
                 let sx = q + r;
                 let sy = q - r;
                 let sy_sign: $Real = if sy < 0.0 { -1.0 } else { 1.0 };
-                let singular_values = <$Vec2>::new(sx, sy * sy_sign);
+                let singular_values = <$Vec2>::new(sx * scale, (sy * sy_sign) * scale);
 
                 let a2 = h.atan2(e);
-                // When r ≈ 0 (pure rotation case), a1 is arbitrary. Set a1 = a2
-                // so that theta = 0 and phi = a2 (the rotation angle).
-                let a1 = if r < 1e-10 { a2 } else { g.atan2(f) };
+                let a1 = if r <= 16.0 * <$Real>::EPSILON {
+                    a2
+                } else {
+                    g.atan2(f)
+                };
                 let theta = (a2 - a1) * 0.5;
                 let phi = (a2 + a1) * 0.5;
                 let st = theta.sin();
@@ -80,9 +100,8 @@ macro_rules! impl_svd2 {
             #[inline]
             pub fn recompose(&self) -> $Mat2 {
                 let u_s = <$Mat2>::from_cols(self.u.col(0) * self.s.x, self.u.col(1) * self.s.y);
-                u_s * self.vt.transpose()
+                u_s * self.vt
             }
-
         }
     };
 }
@@ -144,14 +163,9 @@ mod tests {
         let mat = glam::Mat2::from_cols_array_2d(&[[4.0, 3.0], [2.0, 1.0]]);
         let svd = Svd2::from_matrix(mat);
 
-        // Verify recomposition
         assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-5);
-
-        // Verify singular values are non-negative and sorted
         assert!(svd.s.x >= svd.s.y);
         assert!(svd.s.y >= 0.0);
-
-        // Verify U and V^T are orthogonal
         assert_relative_eq!(
             svd.u * svd.u.transpose(),
             glam::Mat2::IDENTITY,
@@ -170,9 +184,54 @@ mod tests {
         let mat = glam::Mat2::from_angle(angle);
         let svd = Svd2::from_matrix(mat);
 
-        // A rotation matrix has singular values of 1
         assert_relative_eq!(svd.s, glam::Vec2::new(1.0, 1.0), epsilon = 1e-6);
         assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn svd_2x2_extreme_scales_and_sweep() {
+        assert_eq!(Svd2::from_matrix(glam::Mat2::ZERO).s, glam::Vec2::ZERO);
+
+        for scale in [1.0e-40_f32, f32::MIN_POSITIVE, 1.0e-12, 1.0, 1.0e20, 1.0e30] {
+            let m = glam::Mat2::from_cols_array_2d(&[
+                [1.0 * scale, 2.0 * scale],
+                [3.0 * scale, -4.0 * scale],
+            ]);
+            let svd = Svd2::from_matrix(m);
+            assert!(svd.s.is_finite(), "scale={scale}");
+            assert!(svd.s.x >= svd.s.y && svd.s.y >= 0.0, "scale={scale}");
+            let m_n = glam::Mat2::from_cols(m.x_axis / scale, m.y_axis / scale);
+            let s_n = svd.s / scale;
+            let rec_n = glam::Mat2::from_cols(svd.u.col(0) * s_n.x, svd.u.col(1) * s_n.y) * svd.vt;
+            assert_relative_eq!(rec_n, m_n, epsilon = 1e-5);
+        }
+
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next = || -> f32 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for _ in 0..500 {
+            let m = glam::Mat2::from_cols(
+                glam::Vec2::new(next() * 10.0, next() * 10.0),
+                glam::Vec2::new(next() * 10.0, next() * 10.0),
+            );
+            let svd = Svd2::from_matrix(m);
+            assert!(svd.s.x >= svd.s.y && svd.s.y >= 0.0);
+            assert_relative_eq!(
+                svd.u * svd.u.transpose(),
+                glam::Mat2::IDENTITY,
+                epsilon = 1e-5
+            );
+            assert_relative_eq!(
+                svd.vt * svd.vt.transpose(),
+                glam::Mat2::IDENTITY,
+                epsilon = 1e-5
+            );
+            assert_relative_eq!(svd.recompose(), m, epsilon = 1e-5);
+        }
     }
 
     #[cfg(feature = "f64")]
@@ -181,6 +240,6 @@ mod tests {
         let mat = glam::DMat2::from_cols_array_2d(&[[4.0, 3.0], [2.0, 1.0]]);
         let svd = DSvd2::from_matrix(mat);
 
-        assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-10);
+        assert_relative_eq!(svd.recompose(), mat, epsilon = 1e-13);
     }
 }
