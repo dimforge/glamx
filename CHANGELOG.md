@@ -1,3 +1,7 @@
+# Unreleased
+
+- Fix `SymmetricEigen2` returning NaN eigenvectors for a diagonal matrix, and inaccurate ones for a nearly diagonal matrix or very small or large entries.
+
 # v0.3.1
 
 - Add `From` conversions between `Pose2`/`Pose3` and their `(translation, rotation)` tuples.
